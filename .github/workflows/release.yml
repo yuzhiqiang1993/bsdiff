@@ -128,8 +128,12 @@ jobs:
           ./gradlew :bsdiff:jvmTest :bsdiff:macosArm64Test :bsdiff:assembleRelease :bsdiff:publishToMavenLocal \
             -Pxeon.jvmNativeDir=prebuilt-jvm-native \
             -Pxeon.nativeStaticDir=prebuilt-native-static
-          jar tf bsdiff/build/libs/bsdiff-jvm-*.jar | grep "META-INF/native/"
-          READELF=$(find "${ANDROID_HOME}/ndk" -name "llvm-readelf" | sort -V | tail -n 1)
+          JVM_JAR=$(find bsdiff/build/libs -maxdepth 1 -name 'bsdiff-jvm-*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' | head -n 1)
+          test -f "$JVM_JAR"
+          jar tf "$JVM_JAR" | grep "META-INF/native/"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+          READELF=$(find "${SDK_ROOT}/ndk" -name "llvm-readelf" 2>/dev/null | sort -V | tail -n 1)
+          test -x "$READELF"
           for so in $(find bsdiff/build/intermediates/merged_native_libs/release -name "libxeon_bsdiff.so"); do
             "$READELF" -l "$so" | grep "LOAD" | grep -q "0x4000"
           done
@@ -145,7 +149,7 @@ jobs:
             echo "Skipping Maven Central publish: MAVEN_CENTRAL_USERNAME secret is not configured."
             exit 0
           fi
-          ./gradlew :bsdiff:publishAllPublicationsToMavenCentralRepository \
+          ./gradlew :bsdiff:publishAndReleaseToMavenCentral \
             -Pxeon.jvmNativeDir=prebuilt-jvm-native \
             -Pxeon.nativeStaticDir=prebuilt-native-static
       - name: Create GitHub Release with CLI Binaries
@@ -153,6 +157,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist-cli/* \
-            --title "XeonBsDiff ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist-cli/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist-cli/* \
+              --title "XeonBsDiff ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

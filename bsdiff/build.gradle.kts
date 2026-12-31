@@ -263,6 +263,8 @@ fun registerStaticLibTask(
                         "-fPIC",
                         "-DHAVE_CONFIG_H=1",
                         "-D_FILE_OFFSET_BITS=64",
+                        "-D_POSIX_C_SOURCE=200809L",
+                        "-D_GNU_SOURCE",
                     )
                 )
                 if (sdkName != null) {
