@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  native-c-core:
+    name: Pure C11 Engine & CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & Build C11 Core + Tests + CLI
+        run: |
+          cmake -S native -B build-native \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DXEON_BUILD_JNI=OFF \
+            -DXEON_BUILD_CLI=ON \
+            -DXEON_BUILD_TESTS=ON
+          cmake --build build-native --parallel
+          ctest --test-dir build-native --output-on-failure
+
+  kmp-android-jvm:
+    name: KMP Android AAR (16KB Check) + JVM Tests + Samples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run JVM & Linux Native Tests
+        run: ./gradlew :bsdiff:jvmTest :bsdiff:linuxX64Test
+      - name: Build Android Release AAR & Verify 16KB ELF Alignment
+        run: |
+          ./gradlew :bsdiff:assembleRelease
+          READELF=$(find "${ANDROID_HOME}/ndk" -name "llvm-readelf" | sort -V | tail -n 1)
+          for so in $(find bsdiff/build/intermediates/merged_native_libs/release -name "libxeon_bsdiff.so"); do
+            echo "Checking 16KB alignment: $so"
+            "$READELF" -l "$so" | grep "LOAD" | grep -q "0x4000"
+          done
+      - name: Build Samples (Desktop & Android)
+        run: ./gradlew :sample:desktopApp:compileKotlinJvm :sample:androidApp:assembleDebug
+
+  kmp-apple:
+    name: KMP macOS & iOS Targets
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run macOS Native Tests & Compile iOS Targets
+        run: |
+          ./gradlew :bsdiff:macosArm64Test \
+            :bsdiff:compileKotlinIosArm64 \
+            :bsdiff:compileKotlinIosSimulatorArm64 \
+            :sample:shared:compileKotlinIosSimulatorArm64

@@ -1,0 +1,158 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish_maven:
+        description: '发布到 Maven Central Portal（需已配置 Secrets）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-jvm-natives-and-cli:
+    name: Build Native JNI & CLI (${{ matrix.classifier }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            classifier: macos-aarch64
+            jni_lib: libxeon_bsdiff.dylib
+            cli_bin: xeon-bsdiff
+            extra_cmake: '-DCMAKE_OSX_ARCHITECTURES=arm64'
+          - os: macos-15
+            classifier: macos-x86_64
+            jni_lib: libxeon_bsdiff.dylib
+            cli_bin: xeon-bsdiff
+            extra_cmake: '-DCMAKE_OSX_ARCHITECTURES=x86_64'
+          - os: ubuntu-latest
+            classifier: linux-x86_64
+            jni_lib: libxeon_bsdiff.so
+            cli_bin: xeon-bsdiff
+            extra_cmake: ''
+          - os: windows-latest
+            classifier: windows-x86_64
+            jni_lib: xeon_bsdiff.dll
+            cli_bin: xeon-bsdiff.exe
+            extra_cmake: ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Configure & Build JNI + CLI + C Tests
+        shell: bash
+        run: |
+          cmake -S native -B build-release \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DXEON_BUILD_JNI=ON \
+            -DXEON_BUILD_CLI=ON \
+            -DXEON_BUILD_TESTS=ON \
+            ${{ matrix.extra_cmake }}
+          cmake --build build-release --config Release --parallel
+          if [[ "${{ matrix.classifier }}" != "macos-x86_64" ]]; then
+            ctest --test-dir build-release -C Release --output-on-failure
+          fi
+      - name: Stage Artifacts
+        shell: bash
+        run: |
+          mkdir -p "stage/jni/META-INF/native/${{ matrix.classifier }}" "stage/cli"
+          JNI_PATH=$(find build-release -maxdepth 2 -name "${{ matrix.jni_lib }}" | head -n 1)
+          CLI_PATH=$(find build-release -maxdepth 2 -name "${{ matrix.cli_bin }}" | head -n 1)
+          test -f "$JNI_PATH"
+          test -f "$CLI_PATH"
+          cp "$JNI_PATH" "stage/jni/META-INF/native/${{ matrix.classifier }}/${{ matrix.jni_lib }}"
+          cp "$CLI_PATH" "stage/cli/xeon-bsdiff-${{ matrix.classifier }}${CLI_PATH##*xeon-bsdiff}"
+          if [[ "${{ matrix.classifier }}" == "linux-x86_64" ]]; then
+            mkdir -p "stage/static/linuxX64"
+            STATIC_PATH=$(find build-release -maxdepth 2 -name "libxeon_bsdiff_core.a" | head -n 1)
+            test -f "$STATIC_PATH"
+            cp "$STATIC_PATH" "stage/static/linuxX64/libxeon_bsdiff_core.a"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jni-${{ matrix.classifier }}
+          path: stage/jni/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.classifier }}
+          path: stage/cli/
+      - uses: actions/upload-artifact@v4
+        if: matrix.classifier == 'linux-x86_64'
+        with:
+          name: static-linuxX64
+          path: stage/static/
+
+  publish-kmp-and-release:
+    name: Assemble KMP Publications & GitHub Release
+    needs: build-jvm-natives-and-cli
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Download Prebuilt JVM Native Libraries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: jni-*
+          path: prebuilt-jvm-native
+          merge-multiple: true
+      - name: Download Prebuilt CLI Binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: dist-cli
+          merge-multiple: true
+      - name: Download Prebuilt Linux x64 Static Core
+        uses: actions/download-artifact@v4
+        with:
+          name: static-linuxX64
+          path: prebuilt-native-static
+      - name: Verify Bundled Native Matrix
+        run: |
+          find prebuilt-jvm-native -type f | sort
+          find prebuilt-native-static -type f | sort
+      - name: Build & Verify KMP Artifacts + 16KB Alignment
+        run: |
+          ./gradlew :bsdiff:jvmTest :bsdiff:macosArm64Test :bsdiff:assembleRelease :bsdiff:publishToMavenLocal \
+            -Pxeon.jvmNativeDir=prebuilt-jvm-native \
+            -Pxeon.nativeStaticDir=prebuilt-native-static
+          jar tf bsdiff/build/libs/bsdiff-jvm-*.jar | grep "META-INF/native/"
+          READELF=$(find "${ANDROID_HOME}/ndk" -name "llvm-readelf" | sort -V | tail -n 1)
+          for so in $(find bsdiff/build/intermediates/merged_native_libs/release -name "libxeon_bsdiff.so"); do
+            "$READELF" -l "$so" | grep "LOAD" | grep -q "0x4000"
+          done
+      - name: Publish to Maven Central Portal
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_maven == true
+        env:
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_IN_MEMORY_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_IN_MEMORY_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ORG_GRADLE_PROJECT_mavenCentralUsername" ]; then
+            echo "Skipping Maven Central publish: MAVEN_CENTRAL_USERNAME secret is not configured."
+            exit 0
+          fi
+          ./gradlew :bsdiff:publishAllPublicationsToMavenCentralRepository \
+            -Pxeon.jvmNativeDir=prebuilt-jvm-native \
+            -Pxeon.nativeStaticDir=prebuilt-native-static
+      - name: Create GitHub Release with CLI Binaries
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist-cli/* \
+            --title "XeonBsDiff ${GITHUB_REF_NAME}" \
+            --generate-notes
