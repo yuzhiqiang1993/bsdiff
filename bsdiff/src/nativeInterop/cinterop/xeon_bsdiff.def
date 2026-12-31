@@ -1,0 +1,4 @@
+package = com.yzq.bsdiff.cinterop
+headers = xeon_bsdiff.h
+headerFilter = xeon_bsdiff.h
+staticLibraries = libxeon_bsdiff_core.a
